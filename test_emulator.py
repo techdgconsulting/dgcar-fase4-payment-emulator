@@ -9,11 +9,29 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+import psycopg
+from psycopg import sql
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import emulator
-from emulator import Store, handler
+from emulator import PostgresConnection, Store, handler
+
+
+class PostgresAdapterTest(unittest.TestCase):
+    def test_dsn_selects_postgres_and_adapter_translates_placeholders(self):
+        postgres_store = Store.__new__(Store)
+        postgres_store.path = 'postgresql://user:password@localhost/payments'
+        sqlite_store = Store.__new__(Store)
+        sqlite_store.path = 'payments.sqlite3'
+        self.assertTrue(postgres_store.is_postgres)
+        self.assertFalse(sqlite_store.is_postgres)
+
+        connection = mock.Mock()
+        adapter = PostgresConnection(connection)
+        adapter.execute('SELECT id FROM payments WHERE idempotency_key=?', ('key',))
+        connection.execute.assert_called_once_with(
+            'SELECT id FROM payments WHERE idempotency_key=%s', ('key',))
 
 
 class EmulatorTest(unittest.TestCase):
@@ -22,6 +40,7 @@ class EmulatorTest(unittest.TestCase):
         self.store = Store(os.path.join(self.tmp.name, 'test.sqlite3'))
         self.token = 't' * 32
         self.secret = 's' * 32
+        self.default_key = str(uuid.uuid4())
         self.api = ThreadingHTTPServer(('127.0.0.1', 0), handler(self.store, self.token))
         self.thread = threading.Thread(target=self.api.serve_forever, daemon=True)
         self.thread.start()
@@ -34,7 +53,8 @@ class EmulatorTest(unittest.TestCase):
         self.thread.join()
         self.tmp.cleanup()
 
-    def post(self, body, key='test-key', token=None):
+    def post(self, body, key=None, token=None):
+        key = key or self.default_key
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method='POST', headers={'Authorization': 'Bearer ' + (token or self.token), 'Content-Type': 'application/json', 'X-Idempotency-Key': key})
         try:
             with urllib.request.urlopen(req) as r:
@@ -178,11 +198,12 @@ class EmulatorTest(unittest.TestCase):
         try:
             self.post(self.data)
             url = 'http://127.0.0.1:' + str(receiver.server_port) + '/webhook'
-            self.assertTrue(self.store.deliver_one(url, self.secret))
+            with mock.patch.object(emulator.time, 'time', return_value=1000):
+                self.assertTrue(self.store.deliver_one(url, self.secret))
+                self.assertFalse(self.store.deliver_one(url, self.secret))
             self.assertEqual(visitas, ['/webhook'])
             with self.store.connect() as db:
                 self.assertEqual(db.execute('SELECT attempts, delivered FROM outbox').fetchone(), (1, 0))
-            self.assertFalse(self.store.deliver_one(url, self.secret))
         finally:
             receiver.shutdown()
             receiver.server_close()
@@ -226,6 +247,32 @@ class EmulatorTest(unittest.TestCase):
                 worker()
             self.assertEqual(store.return_value.deliver_one.call_count, 3)
             self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(1)])
+
+
+@unittest.skipUnless(os.environ.get('PAYMENT_TEST_DATABASE_URL'), 'PostgreSQL integration URL not configured')
+class PostgresIntegrationTest(EmulatorTest):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.database_url = os.environ['PAYMENT_TEST_DATABASE_URL']
+        self.schema = 'payment_test_' + uuid.uuid4().hex
+        with psycopg.connect(self.database_url, autocommit=True) as db:
+            db.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(self.schema)))
+        options = f'options=-csearch_path%3D{self.schema}'
+        separator = '&' if '?' in self.database_url else '?'
+        self.store = Store(self.database_url + separator + options)
+        self.token = 't' * 32
+        self.secret = 's' * 32
+        self.default_key = str(uuid.uuid4())
+        self.api = ThreadingHTTPServer(('127.0.0.1', 0), handler(self.store, self.token))
+        self.thread = threading.Thread(target=self.api.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = 'http://127.0.0.1:' + str(self.api.server_port) + '/v1/payments'
+        self.data = {'external_reference': str(uuid.uuid4()), 'transaction_amount': '100.50', 'simulation_result': 'approved'}
+
+    def tearDown(self):
+        super().tearDown()
+        with psycopg.connect(self.database_url, autocommit=True) as db:
+            db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(self.schema)))
 
 
 if __name__ == '__main__':
