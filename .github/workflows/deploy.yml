@@ -51,32 +51,59 @@ jobs:
       - name: Start PostgreSQL test dependency
         if: ${{ true }}
         run: |
-          docker run --detach --name dgcar-payment-test-db             --env POSTGRES_USER=payment_test             --env POSTGRES_PASSWORD=payment_test_only             --env POSTGRES_DB=payment_emulator_test             --publish 127.0.0.1:5432:5432 postgres:16
+          network="dgcar-payment-tests-${GITHUB_RUN_ID}"
+          container="dgcar-payment-test-db-${GITHUB_RUN_ID}"
+          docker network create "$network"
+          docker run --detach --name "$container" --network "$network" --network-alias postgres \
+            --env POSTGRES_USER=payment_test \
+            --env POSTGRES_PASSWORD=payment_test_only \
+            --env POSTGRES_DB=payment_emulator_test \
+            postgres:16
           for attempt in $(seq 1 30); do
-            if docker exec dgcar-payment-test-db pg_isready -U payment_test -d payment_emulator_test >/dev/null 2>&1; then
+            if docker exec "$container" pg_isready -U payment_test -d payment_emulator_test >/dev/null 2>&1; then
               exit 0
             fi
             sleep 2
           done
-          docker logs dgcar-payment-test-db
+          docker logs "$container"
           exit 1
       - name: Lint Python
         if: ${{ true }}
-        uses: astral-sh/ruff-action@v3
-        with:
-          version: '0.14.14'
-          args: check .
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/payment-emulator-tests"
+          docker run --rm --network "dgcar-payment-tests-${GITHUB_RUN_ID}" \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/payment-emulator-tests:/tmp/payment-tests" \
+            --workdir /workspace \
+            python:3.12-slim sh -euc '
+              python -m venv /tmp/payment-tests/venv
+              . /tmp/payment-tests/venv/bin/activate
+              python -m pip install --disable-pip-version-check -r requirements-test.txt ruff==0.14.14
+              python -m ruff check .
+            '
       - name: Validate and test
         if: ${{ true }}
-        env:
-          PAYMENT_TEST_DATABASE_URL: postgresql://payment_test:payment_test_only@127.0.0.1:5432/payment_emulator_test
         run: |
-          python3 -m pip install --disable-pip-version-check -r requirements-test.txt
-          python3 -m coverage run --branch --source=emulator -m unittest -v
-          python3 -m coverage report --fail-under=90
+          set -euo pipefail
+          docker run --rm --network "dgcar-payment-tests-${GITHUB_RUN_ID}" \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/payment-emulator-tests:/tmp/payment-tests" \
+            --workdir /workspace \
+            --env PAYMENT_TEST_DATABASE_URL=postgresql://payment_test:payment_test_only@postgres:5432/payment_emulator_test \
+            python:3.12-slim sh -euc '
+              . /tmp/payment-tests/venv/bin/activate
+              python -m coverage run --branch --source=emulator -m unittest -v
+              python -m coverage report --fail-under=90
+            '
       - name: Clean up PostgreSQL test dependency
         if: always() && ${{ true }}
-        run: docker rm --force dgcar-payment-test-db || true
+        run: |
+          docker rm --force "dgcar-payment-test-db-${GITHUB_RUN_ID}" >/dev/null 2>&1 || true
+          docker network rm "dgcar-payment-tests-${GITHUB_RUN_ID}" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/payment-emulator-tests"
       - name: Confirm runner AWS identity
         run: aws sts get-caller-identity >/dev/null
       - name: Authenticate Docker to ECR

@@ -9,6 +9,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import psycopg
+from psycopg.rows import tuple_row
 from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,21 +20,42 @@ from urllib.parse import urlparse
 class Store:
     def __init__(self, path):
         self.path = path
-        with self.connect() as db:
-            db.executescript('''
-              PRAGMA journal_mode=WAL;
-              CREATE TABLE IF NOT EXISTS payments (
-                id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
-                request TEXT NOT NULL, response TEXT NOT NULL);
-              CREATE TABLE IF NOT EXISTS outbox (
-                id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
-                payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                next_attempt REAL NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY(payment_id) REFERENCES payments(id));
-            ''')
+        if self.is_postgres:
+            with self.connect() as db:
+                db.execute('''CREATE TABLE IF NOT EXISTS payments (
+                    id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+                    request TEXT NOT NULL, response TEXT NOT NULL)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS outbox (
+                    id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
+                    payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    delivered BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    FOREIGN KEY(payment_id) REFERENCES payments(id))''')
+        else:
+            with self.connect() as db:
+                db.executescript('''
+                  PRAGMA journal_mode=WAL;
+                  CREATE TABLE IF NOT EXISTS payments (
+                    id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+                    request TEXT NOT NULL, response TEXT NOT NULL);
+                  CREATE TABLE IF NOT EXISTS outbox (
+                    id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
+                    payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt REAL NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(payment_id) REFERENCES payments(id));
+                ''')
+
+    @property
+    def is_postgres(self):
+        return self.path.startswith(('postgres://', 'postgresql://'))
 
     @contextmanager
     def connect(self):
+        if self.is_postgres:
+            with psycopg.connect(self.path, row_factory=tuple_row) as db:
+                yield PostgresConnection(db)
+            return
         db = sqlite3.connect(self.path, timeout=10)
         try:
             db.execute('PRAGMA foreign_keys=ON')
@@ -61,7 +84,10 @@ class Store:
             raise ValueError('Resultado inválido')
         normalized = json.dumps({'external_reference': reference, 'transaction_amount': amount, 'simulation_result': result}, sort_keys=True, separators=(',', ':'))
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+            if self.is_postgres:
+                db.execute('SELECT pg_advisory_xact_lock(hashtext(?))', (key,))
+            else:
+                db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT request,response FROM payments WHERE idempotency_key=?', (key,)).fetchone()
             if row:
                 if row[0] != normalized:
@@ -82,8 +108,13 @@ class Store:
     def deliver_one(self, url, secret):
         # BEGIN IMMEDIATE serializa entregas; a transação é mantida durante a chamada.
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT id,payload,attempts FROM outbox WHERE delivered=0 AND next_attempt<=? ORDER BY rowid LIMIT 1', (time.time(),)).fetchone()
+            if self.is_postgres:
+                row = db.execute('''SELECT id,payload,attempts FROM outbox
+                    WHERE delivered=FALSE AND next_attempt<=?
+                    ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED''', (time.time(),)).fetchone()
+            else:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT id,payload,attempts FROM outbox WHERE delivered=0 AND next_attempt<=? ORDER BY rowid LIMIT 1', (time.time(),)).fetchone()
             if not row:
                 return False
             event_id, payload, attempts = row
@@ -96,8 +127,16 @@ class Store:
                     success = 200 <= response.status < 300
             except (OSError, urllib.error.URLError, ValueError):
                 success = False
-            db.execute('UPDATE outbox SET attempts=?,delivered=?,next_attempt=? WHERE id=?', (attempts + 1, int(success), time.time() + min(2 ** min(attempts, 6), 60), event_id))
+            db.execute('UPDATE outbox SET attempts=?,delivered=?,next_attempt=? WHERE id=?', (attempts + 1, success, time.time() + min(2 ** min(attempts, 6), 60), event_id))
             return True
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query, parameters=()):
+        return self.connection.execute(query.replace('?', '%s'), parameters)
 
 
 class Conflict(Exception):
@@ -154,7 +193,7 @@ def handler(store, token, worker=None):
                 return self.reply(409, {'error': 'idempotency_key_already_used'})
             except (ValueError, TypeError, KeyError, AttributeError):
                 return self.reply(400, {'error': 'invalid_request'})
-            except sqlite3.Error:
+            except (sqlite3.Error, psycopg.Error):
                 return self.reply(503, {'error': 'unavailable'})
 
         def do_GET(self):
@@ -165,7 +204,7 @@ def handler(store, token, worker=None):
                         with store.connect() as db:
                             db.execute('SELECT 1 FROM payments LIMIT 1').fetchone()
                             db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone()
-                    except sqlite3.Error:
+                    except (sqlite3.Error, psycopg.Error):
                         alive = False
                 return self.reply(200 if alive else 503, {'status': 'ok' if alive else 'unavailable'})
             if not self.authenticated():
@@ -183,13 +222,13 @@ def main():
     parsed = urlparse(url)
     if len(token) < 32 or len(secret) < 32 or parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
         raise ValueError('Configuração inválida')
-    store = Store(os.environ.get('PAYMENT_DB', 'payments.sqlite3'))
+    store = Store(os.environ.get('PAYMENT_DATABASE_URL', os.environ.get('PAYMENT_DB', 'payments.sqlite3')))
     def worker():
         while True:
             try:
                 if not store.deliver_one(url, secret):
                     time.sleep(1)
-            except sqlite3.Error:
+            except (sqlite3.Error, psycopg.Error):
                 time.sleep(1)
     worker_thread = threading.Thread(target=worker, daemon=True)
     worker_thread.start()
